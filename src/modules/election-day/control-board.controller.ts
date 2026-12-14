@@ -36,6 +36,8 @@ export class ControlBoardController {
             municipalityCode: '23001',
             status: 'en_operacion',
             hasNovelties: true,
+            estimatedParticipation: 300,
+            totalDivipol: 364,
           },
         ],
         summary: [

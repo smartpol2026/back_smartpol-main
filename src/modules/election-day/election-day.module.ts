@@ -7,6 +7,9 @@ import { CampaignUser } from '../../database/entities/campaign-user.entity';
 import { User } from '../../database/entities/user.entity';
 import { VotingBooth } from '../../database/entities/voting-booth.entity';
 import { Campaign } from '../../database/entities/campaigns.entity';
+import { Divipol } from '../../database/entities/divipol.entity';
+import { Candidate } from '../../database/entities/candidate.entity';
+import { ElectionResult } from '../../database/entities/election-result.entity';
 import { ElectionDayService } from './election-day.service';
 import { ElectionDayController } from './election-day.controller';
 import { EvidenceStorageService } from './evidence-storage.service';
@@ -28,6 +31,9 @@ import { ControlBoardController } from './control-board.controller';
       User,
       VotingBooth,
       Campaign,
+      Divipol,
+      Candidate,
+      ElectionResult,
     ]),
   ],
   controllers: [ElectionDayController, ControlBoardController],

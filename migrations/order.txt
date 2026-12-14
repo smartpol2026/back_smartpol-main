@@ -62,3 +62,7 @@ add-table-report-evidence-file-fields.sql
 add-voting-booth-coordinates-and-admin-control-board.sql
 assign-permissions-to-campaign-director-and-electoral-witness.sql
 revoke-election-day-view-permissions-from-superadmin.sql
+add-is-e14-to-table-reports.sql
+widen-table-reports-estimated-participation.sql
+add-election-results.sql
+grant-election-results-read-to-campaign-director.sql

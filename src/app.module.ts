@@ -45,6 +45,7 @@ import {
   WitnessTableAssignment,
   TableReport,
   TableNovelty,
+  ElectionResult,
 } from './database/entities';
 
 @Module({
@@ -86,6 +87,7 @@ import {
         WitnessTableAssignment,
         TableReport,
         TableNovelty,
+        ElectionResult,
       ],
       synchronize: false,
       logging:
@@ -129,6 +131,7 @@ import {
       WitnessTableAssignment,
       TableReport,
       TableNovelty,
+      ElectionResult,
     ]),
     AuthModule,
     CorporationModule,

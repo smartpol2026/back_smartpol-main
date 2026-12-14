@@ -1,7 +1,7 @@
 import { Injectable, InternalServerErrorException } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { createReadStream, existsSync, mkdirSync } from 'fs';
-import { access, writeFile } from 'fs/promises';
+import { access, unlink, writeFile } from 'fs/promises';
 import { extname, join } from 'path';
 import { Readable } from 'stream';
 
@@ -45,6 +45,16 @@ export class EvidenceStorageService {
 
   getAbsolutePath(relativePath: string): string {
     return join(process.cwd(), 'uploads', relativePath);
+  }
+
+  async removeEvidenceFile(relativePath: string): Promise<void> {
+    try {
+      await unlink(this.getAbsolutePath(relativePath));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+    }
   }
 
   async openEvidenceStream(relativePath: string): Promise<Readable> {
