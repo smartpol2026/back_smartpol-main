@@ -1,11 +1,14 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { In, QueryFailedError, Repository } from 'typeorm';
 import { WitnessTableAssignment } from '../../database/entities/witness-table-assignment.entity';
 import { TableReport } from '../../database/entities/table-report.entity';
 import { TableNovelty } from '../../database/entities/table-novelty.entity';
@@ -13,6 +16,15 @@ import { CampaignUser } from '../../database/entities/campaign-user.entity';
 import { User } from '../../database/entities/user.entity';
 import { VotingBooth } from '../../database/entities/voting-booth.entity';
 import { Campaign } from '../../database/entities/campaigns.entity';
+import { Divipol } from '../../database/entities/divipol.entity';
+import { Candidate } from '../../database/entities/candidate.entity';
+import {
+  ELECTION_RESULT_UNIQUE,
+  ElectionResult,
+} from '../../database/entities/election-result.entity';
+import { CreateElectionResultDto } from './dto/create-election-result.dto';
+import { ListElectionResultsQueryDto } from './dto/list-election-results-query.dto';
+import { ListTableReportsQueryDto } from './dto/list-table-reports-query.dto';
 import { AssignWitnessTableDto } from './dto/assign-witness-table.dto';
 import { CreateTableReportDto } from './dto/create-table-report.dto';
 import { CreateTableNoveltyDto } from './dto/create-table-novelty.dto';
@@ -31,6 +43,8 @@ type AuthUser = {
 
 @Injectable()
 export class ElectionDayService {
+  private readonly logger = new Logger(ElectionDayService.name);
+
   constructor(
     @InjectRepository(WitnessTableAssignment)
     private readonly assignmentRepo: Repository<WitnessTableAssignment>,
@@ -46,9 +60,229 @@ export class ElectionDayService {
     private readonly boothRepo: Repository<VotingBooth>,
     @InjectRepository(Campaign)
     private readonly campaignRepo: Repository<Campaign>,
+    @InjectRepository(Divipol)
+    private readonly divipolRepo: Repository<Divipol>,
     private readonly evidenceStorage: EvidenceStorageService,
     private readonly realtime: ElectionDayRealtimeService,
+    @InjectRepository(Candidate)
+    private readonly candidateRepo: Repository<Candidate>,
+    @InjectRepository(ElectionResult)
+    private readonly resultRepo: Repository<ElectionResult>,
   ) {}
+
+  private getResultOrganizationId(authUser: AuthUser): number {
+    if (!authUser.organizationId) {
+      throw new ForbiddenException(
+        'El usuario debe pertenecer a una organización',
+      );
+    }
+    return authUser.organizationId;
+  }
+
+  async listResultCampaigns(authUser: AuthUser) {
+    return this.campaignRepo.find({
+      where: {
+        organizationId: this.getResultOrganizationId(authUser),
+        status: true,
+      },
+      select: { id: true, name: true },
+      loadEagerRelations: false,
+      order: { name: 'ASC', id: 'ASC' },
+    });
+  }
+
+  private isActiveResultCampaign(
+    authUser: AuthUser,
+    campaignId: number,
+  ) {
+    return this.campaignRepo.existsBy({
+      id: campaignId,
+      organizationId: this.getResultOrganizationId(authUser),
+      status: true,
+    });
+  }
+
+  private async assertResultCampaignAccess(
+    authUser: AuthUser,
+    campaignId: number,
+  ) {
+    if (!(await this.isActiveResultCampaign(authUser, campaignId))) {
+      throw new ForbiddenException(
+        'Campaña no habilitada para acceder a resultados',
+      );
+    }
+  }
+
+  private async canReadElectionResults(authUser: AuthUser, campaignId: number) {
+    if (authUser.roleId !== 5 && authUser.roleId !== 7) return false;
+    if (!(await this.isActiveResultCampaign(authUser, campaignId))) return false;
+
+    return (
+      authUser.roleId === 5 ||
+      this.campaignUserRepo.existsBy({ userId: authUser.id, campaignId })
+    );
+  }
+
+  private mapElectionResult(
+    result: Pick<
+      ElectionResult,
+      'id' | 'candidateId' | 'votingBoothId' | 'tableNumber' | 'votes'
+    >,
+    candidateName: string,
+    votingBoothName: string,
+  ) {
+    return {
+      id: result.id,
+      candidateId: result.candidateId,
+      candidateName,
+      votingBoothId: result.votingBoothId,
+      votingBoothName,
+      tableNumber: result.tableNumber,
+      votes: result.votes,
+      evidenceUrl: `/election-day/results/${result.id}/evidence`,
+    };
+  }
+
+  async listElectionResults(
+    authUser: AuthUser,
+    { campaignId, page = 1, limit = 20 }: ListElectionResultsQueryDto,
+  ) {
+    if (!(await this.canReadElectionResults(authUser, campaignId))) {
+      throw new ForbiddenException(
+        'Campaña no habilitada para acceder a resultados',
+      );
+    }
+    const [results, total] = await this.resultRepo.findAndCount({
+      where: { campaignId },
+      relations: { candidate: true, votingBooth: true },
+      select: {
+        id: true,
+        candidateId: true,
+        votingBoothId: true,
+        tableNumber: true,
+        votes: true,
+        candidate: { id: true, name: true },
+        votingBooth: { id: true, name: true },
+      },
+      order: { id: 'DESC' },
+      skip: (page - 1) * limit,
+      take: limit,
+    });
+    const pages = Math.ceil(total / limit);
+    return {
+      data: results.map((result) =>
+        this.mapElectionResult(
+          result,
+          result.candidate.name,
+          result.votingBooth.name,
+        ),
+      ),
+      total,
+      page,
+      limit,
+      pages,
+      hasNextPage: page < pages,
+      hasPreviousPage: page > 1,
+    };
+  }
+
+  async getElectionResultEvidence(authUser: AuthUser, id: number) {
+    const result =
+      id > 0 && id <= 2_147_483_647 && (await this.resultRepo.findOneBy({ id }));
+    if (
+      !result ||
+      !(await this.canReadElectionResults(authUser, result.campaignId))
+    ) {
+      throw new NotFoundException('Evidencia no encontrada');
+    }
+
+    return {
+      stream: await this.evidenceStorage.openEvidenceStream(result.evidencePath),
+      mimeType: result.evidenceMimeType,
+      sizeBytes: result.evidenceSizeBytes,
+    };
+  }
+
+  async createElectionResult(
+    authUser: AuthUser,
+    dto: CreateElectionResultDto,
+    file: Express.Multer.File,
+  ) {
+    if (authUser.roleId !== 5) {
+      throw new ForbiddenException('Solo el Digitador puede registrar resultados');
+    }
+    const { campaignId, candidateId, votingBoothId, tableNumber, votes } = dto;
+    await this.assertResultCampaignAccess(authUser, campaignId);
+
+    const [candidate, booth, assignedTable] = await Promise.all([
+      this.candidateRepo.findOne({
+        where: { id: candidateId, campaignId },
+        select: { id: true, name: true },
+      }),
+      this.boothRepo.findOne({
+        where: { id: votingBoothId },
+        select: { id: true, name: true, mesas: true },
+      }),
+      this.assignmentRepo.existsBy({ campaignId, votingBoothId, tableNumber }),
+    ]);
+
+    if (!candidate) {
+      throw new UnprocessableEntityException(
+        'El candidato no pertenece a la campaña',
+      );
+    }
+    if (!booth || tableNumber > booth.mesas || !assignedTable) {
+      throw new UnprocessableEntityException(
+        'La mesa no está habilitada en la campaña',
+      );
+    }
+
+    const key = { campaignId, candidateId, votingBoothId, tableNumber };
+    const duplicateMessage = 'Ya existe un resultado para el candidato y la mesa';
+    if (await this.resultRepo.existsBy(key)) {
+      throw new ConflictException(duplicateMessage);
+    }
+
+    const evidence = await this.evidenceStorage.saveEvidenceFile(file);
+    try {
+      const saved = await this.resultRepo.save({
+        ...key,
+        votes,
+        createdByUserId: authUser.id,
+        evidencePath: evidence.relativePath,
+        evidenceOriginalName: evidence.originalName,
+        evidenceMimeType: evidence.mimeType,
+        evidenceSizeBytes: evidence.sizeBytes,
+      });
+      return this.mapElectionResult(
+        { ...key, id: saved.id, votes },
+        candidate.name,
+        booth.name,
+      );
+    } catch (error) {
+      try {
+        await this.evidenceStorage.removeEvidenceFile(evidence.relativePath);
+      } catch (cleanupError) {
+        this.logger.error(
+          'No se pudo limpiar la evidencia del resultado',
+          cleanupError,
+        );
+      }
+      if (error instanceof QueryFailedError) {
+        const cause = error.driverError as {
+          code?: string;
+          constraint?: string;
+        };
+        if (
+          cause.code === '23505' &&
+          cause.constraint === ELECTION_RESULT_UNIQUE
+        ) {
+          throw new ConflictException(duplicateMessage);
+        }
+      }
+      throw error;
+    }
+  }
 
   private readonly severityOrder: Record<string, number> = {
     critica: 0,
@@ -80,6 +314,7 @@ export class ElectionDayService {
       status: report.status,
       estimatedParticipation: report.estimatedParticipation,
       observations: report.observations,
+      isE14: !!report.isE14,
       createdByUserId: report.createdByUserId,
       createdAt: report.createdAt,
       hasEvidence: hasStoredEvidence || !!report.evidenceUrl,
@@ -91,7 +326,63 @@ export class ElectionDayService {
       evidenceUrl: hasStoredEvidence
         ? `/election-day/my-table/reports/${report.id}/evidence`
         : report.evidenceUrl,
+      ...(report.campaign
+        ? {
+            campaign: {
+              id: report.campaign.id,
+              name: report.campaign.name,
+            },
+          }
+        : {}),
+      ...(report.votingBooth
+        ? {
+            votingBooth: {
+              id: report.votingBooth.id,
+              name: report.votingBooth.name,
+              code: report.votingBooth.code,
+              municipalityId: report.votingBooth.municipalityId,
+              municipalityName:
+                (report.votingBooth as any).municipality?.name ?? null,
+            },
+          }
+        : {}),
+      ...(report.createdByUser
+        ? {
+            createdByUser: {
+              id: report.createdByUser.id,
+              email: report.createdByUser.email,
+            },
+          }
+        : {}),
     };
+  }
+
+  private async assertReportAccessOrThrow(
+    authUser: AuthUser,
+    report: TableReport,
+  ): Promise<void> {
+    if (authUser.roleId !== 1) {
+      await this.ensureCampaignAccessOrThrow(authUser.id, report.campaignId);
+    }
+
+    // Testigo: solo reportes de su mesa asignada
+    if (authUser.roleId === 8) {
+      const assignment = await this.assignmentRepo.findOne({
+        where: {
+          userId: authUser.id,
+          campaignId: report.campaignId,
+        },
+      });
+      if (
+        !assignment ||
+        assignment.votingBoothId !== report.votingBoothId ||
+        assignment.tableNumber !== report.tableNumber
+      ) {
+        throw new ForbiddenException(
+          'No tiene permisos para realizar esta operación',
+        );
+      }
+    }
   }
 
   async getUserCampaignIds(userId: number): Promise<number[]> {
@@ -225,7 +516,7 @@ export class ElectionDayService {
       );
     }
 
-    const [latestReport, reports, novelties] = await Promise.all([
+    const [latestReport, reports, novelties, divipol] = await Promise.all([
       this.reportRepo.findOne({
         where: {
           campaignId: scopedCampaignId,
@@ -252,6 +543,13 @@ export class ElectionDayService {
         order: { createdAt: 'DESC' },
         take: 20,
       }),
+      // Mismo criterio que voters: divipol.puesto = votingBoothId, divipol.mesa = tableNumber
+      this.divipolRepo.findOne({
+        where: {
+          puesto: assignment.votingBoothId,
+          mesa: assignment.tableNumber,
+        },
+      }),
     ]);
 
     return {
@@ -263,6 +561,7 @@ export class ElectionDayService {
       tableNumber: assignment.tableNumber,
       municipalityName:
         (assignment.votingBooth as any)?.municipality?.name ?? null,
+      totalDivipol: divipol?.total_por_mesa ?? 0,
       currentStatus: latestReport?.status ?? 'sin_reporte',
       latestReport: latestReport
         ? this.mapReportForResponse(latestReport)
@@ -300,6 +599,7 @@ export class ElectionDayService {
       status: dto.status,
       estimatedParticipation: dto.estimatedParticipation ?? null,
       observations: dto.observations ?? null,
+      isE14: dto.isE14 ?? false,
       evidenceUrl,
       evidencePath,
       evidenceOriginalName,
@@ -325,6 +625,7 @@ export class ElectionDayService {
         savedReport.estimatedParticipation == null
           ? null
           : Number(savedReport.estimatedParticipation),
+      isE14: !!savedReport.isE14,
       hasEvidence: !!savedReport.evidencePath || !!savedReport.evidenceUrl,
       createdAt: savedReport.createdAt,
     };
@@ -349,25 +650,13 @@ export class ElectionDayService {
       throw new NotFoundException('Evidencia no encontrada');
     }
 
-    await this.ensureCampaignAccessOrThrow(authUser.id, report.campaignId);
-
-    // Testigo: solo evidencias de su mesa asignada
-    if (authUser.roleId === 8) {
-      const assignment = await this.assignmentRepo.findOne({
-        where: {
-          userId: authUser.id,
-          campaignId: report.campaignId,
-        },
-      });
-      if (
-        !assignment ||
-        assignment.votingBoothId !== report.votingBoothId ||
-        assignment.tableNumber !== report.tableNumber
-      ) {
-        throw new ForbiddenException(
-          'No tiene permisos para realizar esta operación',
-        );
+    if (authUser.roleId === 5) {
+      if (!report.isE14) {
+        throw new ForbiddenException('Solo puedes consultar evidencia de E-14');
       }
+      await this.assertResultCampaignAccess(authUser, report.campaignId);
+    } else {
+      await this.assertReportAccessOrThrow(authUser, report);
     }
 
     const stream = await this.evidenceStorage.openEvidenceStream(
@@ -512,6 +801,19 @@ export class ElectionDayService {
       }
     }
 
+    const latestReports = [...latestReportByBooth.values()];
+    const divipolByKey = new Map<string, number>();
+    if (latestReports.length) {
+      const puestos = [...new Set(latestReports.map((r) => r.votingBoothId))];
+      const mesas = [...new Set(latestReports.map((r) => r.tableNumber))];
+      const divipolRows = await this.divipolRepo.find({
+        where: { puesto: In(puestos), mesa: In(mesas) },
+      });
+      for (const row of divipolRows) {
+        divipolByKey.set(`${row.puesto}_${row.mesa}`, row.total_por_mesa);
+      }
+    }
+
     const boothsWithNovelties = new Set(
       noveltyBooths.map((row) => Number(row.votingBoothId)),
     );
@@ -526,7 +828,8 @@ export class ElectionDayService {
       const booth = boothById.get(boothId)!;
       const municipality = booth.municipality;
       const department = municipality.department;
-      const latestStatus = latestReportByBooth.get(boothId)?.status;
+      const latest = latestReportByBooth.get(boothId);
+      const latestStatus = latest?.status;
       const status = validStatuses.has(latestStatus ?? '')
         ? latestStatus
         : latestStatus === 'sin_novedad'
@@ -543,6 +846,13 @@ export class ElectionDayService {
         municipalityCode: String(municipality.code).padStart(5, '0'),
         status,
         hasNovelties: boothsWithNovelties.has(booth.id),
+        estimatedParticipation:
+          latest?.estimatedParticipation == null
+            ? null
+            : Number(latest.estimatedParticipation),
+        totalDivipol: latest
+          ? (divipolByKey.get(`${booth.id}_${latest.tableNumber}`) ?? 0)
+          : 0,
       };
     });
 
@@ -699,6 +1009,118 @@ export class ElectionDayService {
     });
 
     return this.sortNoveltiesBySeverityAndDate(novelties);
+  }
+
+  async listCampaignReports(
+    authUser: AuthUser,
+    campaignId: number,
+    query: ListTableReportsQueryDto,
+  ) {
+    if (campaignId < 1 || campaignId > 2_147_483_647) {
+      throw new BadRequestException('campaignId no es válido');
+    }
+
+    let isE14 = query.isE14;
+    if (authUser.roleId === 5) {
+      if (isE14 === false) {
+        throw new ForbiddenException('Solo puedes consultar reportes E-14');
+      }
+      await this.assertResultCampaignAccess(authUser, campaignId);
+      isE14 = true;
+    } else {
+      await this.resolveScopedCampaignId(authUser, campaignId);
+    }
+
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const skip = (page - 1) * limit;
+
+    const qb = this.reportRepo
+      .createQueryBuilder('report')
+      .leftJoinAndSelect('report.votingBooth', 'votingBooth')
+      .leftJoinAndSelect('votingBooth.municipality', 'municipality')
+      .leftJoinAndSelect('report.createdByUser', 'createdByUser')
+      .where('report.campaignId = :campaignId', {
+        campaignId,
+      });
+
+    if (isE14 !== undefined) {
+      qb.andWhere('report.isE14 = :isE14', { isE14 });
+    }
+
+    if (query.votingBoothId) {
+      qb.andWhere('report.votingBoothId = :votingBoothId', {
+        votingBoothId: query.votingBoothId,
+      });
+    }
+
+    if (query.tableNumber) {
+      qb.andWhere('report.tableNumber = :tableNumber', {
+        tableNumber: query.tableNumber,
+      });
+    }
+
+    if (query.userId) {
+      qb.andWhere('report.createdByUserId = :userId', {
+        userId: query.userId,
+      });
+    }
+
+    // Testigo: solo reportes de su mesa asignada
+    if (authUser.roleId === 8) {
+      const assignment = await this.assignmentRepo.findOne({
+        where: { userId: authUser.id, campaignId },
+      });
+      if (!assignment) {
+        throw new ForbiddenException(
+          'No tiene una mesa asignada en esta campaña',
+        );
+      }
+      qb.andWhere('report.votingBoothId = :assignedBoothId', {
+        assignedBoothId: assignment.votingBoothId,
+      });
+      qb.andWhere('report.tableNumber = :assignedTableNumber', {
+        assignedTableNumber: assignment.tableNumber,
+      });
+    }
+
+    qb.orderBy('report.createdAt', 'DESC')
+      .addOrderBy('report.id', 'DESC')
+      .skip(skip)
+      .take(limit);
+
+    const [reports, total] = await qb.getManyAndCount();
+    const pages = Math.ceil(total / limit) || 0;
+
+    return {
+      data: reports.map((report) => this.mapReportForResponse(report)),
+      page,
+      limit,
+      total,
+      pages,
+      hasNextPage: page < pages,
+      hasPreviousPage: page > 1,
+    };
+  }
+
+  async getReportById(authUser: AuthUser, reportId: number) {
+    const report = await this.reportRepo.findOne({
+      where: { id: reportId },
+      relations: [
+        'campaign',
+        'votingBooth',
+        'votingBooth.municipality',
+        'createdByUser',
+      ],
+    });
+
+    if (!report) {
+      throw new NotFoundException('Reporte no encontrado');
+    }
+
+    await this.assertReportAccessOrThrow(authUser, report);
+
+    return this.mapReportForResponse(report);
   }
 
   async ensureCampaignAccessOrThrow(

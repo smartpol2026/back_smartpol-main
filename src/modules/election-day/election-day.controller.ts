@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Param,
   ParseIntPipe,
   Patch,
@@ -9,9 +10,12 @@ import {
   Query,
   Request,
   Res,
+  StreamableFile,
   UploadedFile,
   UseInterceptors,
   BadRequestException,
+  FileTypeValidator,
+  ParseFilePipe,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
@@ -29,16 +33,111 @@ import { ElectionDayService } from './election-day.service';
 import { AssignWitnessTableDto } from './dto/assign-witness-table.dto';
 import { CreateTableReportDto } from './dto/create-table-report.dto';
 import { CreateTableNoveltyDto } from './dto/create-table-novelty.dto';
+import { ListTableReportsQueryDto } from './dto/list-table-reports-query.dto';
+import { CreateElectionResultDto } from './dto/create-election-result.dto';
+import { ListElectionResultsQueryDto } from './dto/list-election-results-query.dto';
 
 const ALLOWED_EVIDENCE_MIME =
   /^(image\/(jpeg|jpg|png|webp|gif)|video\/(mp4|webm|quicktime|ogg))$/i;
 const MAX_EVIDENCE_BYTES = 50 * 1024 * 1024; // 50 MB
+const RESULT_EVIDENCE_MIME = /^image\/(jpeg|png|webp|gif)$/;
 
 @ApiTags('Election Day')
 @ApiBearerAuth('access-token')
 @Controller('election-day')
 export class ElectionDayController {
   constructor(private readonly electionDayService: ElectionDayService) {}
+
+  @Get('results/campaigns')
+  @Permission('election-results:create')
+  @ApiOperation({
+    summary: 'Listar campañas habilitadas para registrar resultados',
+  })
+  listResultCampaigns(@Request() req: any) {
+    return this.electionDayService.listResultCampaigns(req.user);
+  }
+
+  @Get('results')
+  @Permission(['election-results:read', 'election-results:create'])
+  @ApiOperation({ summary: 'Listar resultados de una campaña con paginación' })
+  listElectionResults(
+    @Request() req: any,
+    @Query() query: ListElectionResultsQueryDto,
+  ) {
+    return this.electionDayService.listElectionResults(req.user, query);
+  }
+
+  @Get('results/:id/evidence')
+  @Permission(['election-results:read', 'election-results:create'])
+  @ApiOperation({ summary: 'Obtener la imagen de evidencia de un resultado' })
+  @Header('Cache-Control', 'private, no-store')
+  @Header('Content-Security-Policy', 'sandbox')
+  @Header('X-Content-Type-Options', 'nosniff')
+  async getElectionResultEvidence(
+    @Request() req: any,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    const evidence = await this.electionDayService.getElectionResultEvidence(
+      req.user,
+      id,
+    );
+    const isImageMime = RESULT_EVIDENCE_MIME.test(evidence.mimeType);
+    return new StreamableFile(evidence.stream, {
+      type: isImageMime ? evidence.mimeType : 'application/octet-stream',
+      disposition: isImageMime ? 'inline' : 'attachment',
+      length: evidence.sizeBytes,
+    });
+  }
+
+  @Post('results')
+  @Permission('election-results:create')
+  @ApiOperation({ summary: 'Registrar un resultado electoral con evidencia' })
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: [
+        'campaignId',
+        'candidateId',
+        'votingBoothId',
+        'tableNumber',
+        'votes',
+        'evidence',
+      ],
+      properties: {
+        campaignId: { type: 'integer', minimum: 1 },
+        candidateId: { type: 'integer', minimum: 1 },
+        votingBoothId: { type: 'integer', minimum: 1 },
+        tableNumber: { type: 'integer', minimum: 1 },
+        votes: { type: 'integer', minimum: 0 },
+        evidence: {
+          type: 'string',
+          format: 'binary',
+          description: 'Imagen JPEG, PNG, WebP o GIF (máximo 50 MB)',
+        },
+      },
+    },
+  })
+  @UseInterceptors(
+    FileInterceptor('evidence', {
+      storage: memoryStorage(),
+      limits: { fileSize: MAX_EVIDENCE_BYTES },
+    }),
+  )
+  createElectionResult(
+    @Request() req: any,
+    @Body() dto: CreateElectionResultDto,
+    @UploadedFile(
+      new ParseFilePipe({
+        validators: [
+          new FileTypeValidator({ fileType: RESULT_EVIDENCE_MIME }),
+        ],
+      }),
+    )
+    evidence: Express.Multer.File,
+  ) {
+    return this.electionDayService.createElectionResult(req.user, dto, evidence);
+  }
 
   @Post('witness-assignments')
   @Permission(['users:update', 'users:manage'])
@@ -89,8 +188,17 @@ export class ElectionDayController {
             'sin_novedad',
           ],
         },
-        estimatedParticipation: { type: 'number', example: 68.5 },
+        estimatedParticipation: {
+          type: 'number',
+          example: 350,
+          description: 'Conteo de personas (no porcentaje)',
+        },
         observations: { type: 'string' },
+        isE14: {
+          type: 'boolean',
+          example: false,
+          description: 'Indica si el reporte corresponde a un formulario E-14',
+        },
         evidence: {
           type: 'string',
           format: 'binary',
@@ -129,7 +237,9 @@ export class ElectionDayController {
   }
 
   @Get('my-table/reports/:reportId/evidence')
-  @Permission(['my-table:read', 'control-board:read'])
+  @Permission(['my-table:read', 'control-board:read', 'election-results:create'])
+  @Header('Cache-Control', 'private, no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
   @ApiOperation({ summary: 'Download evidence file of a table report' })
   async getReportEvidence(
     @Param('reportId', ParseIntPipe) reportId: number,
@@ -200,5 +310,33 @@ export class ElectionDayController {
       req.user,
       campaignId ? parseInt(campaignId, 10) : undefined,
     );
+  }
+
+  @Get('campaigns/:campaignId/reports')
+  @Permission(['control-board:read', 'my-table:read', 'election-results:create'])
+  @ApiOperation({
+    summary:
+      'Listar reportes de una campaña (filtros: puesto, mesa, usuario, E-14)',
+  })
+  listCampaignReports(
+    @Request() req: any,
+    @Param('campaignId', ParseIntPipe) campaignId: number,
+    @Query() query: ListTableReportsQueryDto,
+  ) {
+    return this.electionDayService.listCampaignReports(
+      req.user,
+      campaignId,
+      query,
+    );
+  }
+
+  @Get('reports/:reportId')
+  @Permission(['control-board:read', 'my-table:read'])
+  @ApiOperation({ summary: 'Obtener toda la información de un reporte por id' })
+  getReportById(
+    @Request() req: any,
+    @Param('reportId', ParseIntPipe) reportId: number,
+  ) {
+    return this.electionDayService.getReportById(req.user, reportId);
   }
 }

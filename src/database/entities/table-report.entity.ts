@@ -39,11 +39,15 @@ export class TableReport {
   @Column({ length: 50 })
   status: string;
 
-  @Column({ type: 'numeric', precision: 5, scale: 2, nullable: true })
+  @Column({ type: 'numeric', precision: 10, scale: 2, nullable: true })
   estimatedParticipation: number | null;
 
   @Column({ type: 'text', nullable: true })
   observations: string | null;
+
+  /** Indica si el reporte corresponde a un formulario E-14 */
+  @Column({ type: 'boolean', default: false })
+  isE14: boolean;
 
   /** URL pública de descarga (API) o externa legacy */
   @Column({ type: 'text', nullable: true })

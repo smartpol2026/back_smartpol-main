@@ -22,3 +22,4 @@ export { PoliticalStatus } from './political-status.entity';
 export { WitnessTableAssignment } from './witness-table-assignment.entity';
 export { TableReport } from './table-report.entity';
 export { TableNovelty } from './table-novelty.entity';
+export { ElectionResult } from './election-result.entity';
